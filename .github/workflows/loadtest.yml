@@ -1,0 +1,80 @@
+name: Uji Beban (k6)
+
+on:
+  workflow_dispatch:
+    inputs:
+      idle_minutes:
+        description: "Server mati otomatis jika tidak ada aktivitas (menit)"
+        default: "15"
+
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Pasang dependensi
+        timeout-minutes: 8
+        run: pip install --prefer-binary --progress-bar off -r requirements.txt
+
+      - name: Pasang k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Jalankan aplikasi dan tunnel
+        env:
+          APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          IDLE_MINUTES: ${{ inputs.idle_minutes }}
+        run: |
+          nohup python app.py > app.log 2>&1 &
+          APP_PID=$!
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8080/healthz >/dev/null && break; sleep 1; done
+
+          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+
+          URL=""
+          for attempt in 1 2 3 4 5 6 7 8; do
+            nohup ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8080 > cf.log 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 40); do
+              URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | grep -v '^https://api\.' | head -1 || true)
+              [ -n "$URL" ] && break
+              kill -0 $CF_PID 2>/dev/null || break
+              sleep 1
+            done
+            [ -n "$URL" ] && break
+            echo "Percobaan $attempt gagal: $(grep -m1 -iE 'failed|429' cf.log)"
+            kill $CF_PID 2>/dev/null || true
+            sleep $((attempt * 20))
+          done
+          if [ -z "$URL" ]; then echo "Tunnel gagal dibuat"; cat cf.log; exit 1; fi
+
+          echo "::notice title=Buka alamat ini::$URL"
+          {
+            echo "### Uji Beban siap"
+            echo
+            echo "**$URL**"
+            echo
+            echo "Alamat butuh sekitar 10-30 detik sebelum bisa dibuka. Server mati otomatis jika diam atau lewat batas waktu job."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$NTFY_TOPIC" ]; then curl -s -d "$URL" "https://ntfy.sh/$NTFY_TOPIC" >/dev/null || true; fi
+
+          while kill -0 $APP_PID 2>/dev/null; do sleep 5; done
+          echo "Aplikasi berhenti."
+          tail -n 30 app.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hasil-uji
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 7
